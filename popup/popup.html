@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>InstaAutoScroll</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="popup">
+      <!-- Header -->
+      <header class="header">
+        <div class="logo">
+          <svg
+            class="logo-icon"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+          >
+            <polygon points="5,3 19,12 5,21"></polygon>
+            <line
+              x1="12"
+              y1="3"
+              x2="12"
+              y2="21"
+              stroke-dasharray="2 2"
+              opacity="0.4"
+            ></line>
+          </svg>
+          <h1>InstaAutoScroll</h1>
+        </div>
+        <div class="toggle-wrapper">
+          <label class="toggle" for="toggleSwitch" title="Master ON/OFF">
+            <input type="checkbox" id="toggleSwitch" />
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+      </header>
+
+      <!-- Mode Status -->
+      <div class="status-bar" id="statusBar">
+        <span class="status-dot" id="statusDot"></span>
+        <span class="status-text" id="statusText"
+          >Inactive — no reels detected</span
+        >
+      </div>
+
+      <!-- Auto-Scroll Settings -->
+      <section class="section">
+        <div class="section-header">
+          <svg class="section-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="17 1 21 5 17 9"></polyline>
+            <path d="M3 11V9a4 4 0 0 1 4-4h14"></path>
+            <polyline points="7 23 3 19 7 15"></polyline>
+            <path d="M21 13v2a4 4 0 0 1-4 4H3"></path>
+          </svg>
+          <h2>Auto-Scroll</h2>
+        </div>
+
+        <p class="settings-heading">Advance to next reel:</p>
+
+        <!-- Radio: When video ends -->
+        <label class="radio-label" for="modeVideoEnd">
+          <input type="radio" id="modeVideoEnd" name="advanceMode" value="videoEnd" checked>
+          <span class="radio-custom"></span>
+          <span>When video ends</span>
+        </label>
+
+        <!-- Radio: After timer -->
+        <label class="radio-label" for="modeTimer">
+          <input type="radio" id="modeTimer" name="advanceMode" value="timer">
+          <span class="radio-custom"></span>
+          <span>After a set time</span>
+        </label>
+
+        <!-- Delay Slider (shown only in timer mode) -->
+        <div class="setting-group slider-group" id="sliderGroup" style="display: none;">
+          <label class="setting-label" for="delaySlider">
+            Skip after
+            <span class="setting-value" id="delayValue">30s</span>
+          </label>
+          <input type="range" id="delaySlider" class="slider" min="5" max="120" value="30" step="1">
+          <div class="slider-range">
+            <span>5s</span>
+            <span>120s</span>
+          </div>
+        </div>
+
+        <p class="settings-note">If the video is shorter than the timer, it will move on when the video ends.</p>
+      </section>
+
+      <!-- Media Enlarge Section -->
+      <section class="section">
+        <div class="section-header">
+          <svg class="section-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="15 3 21 3 21 9"></polyline>
+            <polyline points="9 21 3 21 3 15"></polyline>
+            <line x1="21" y1="3" x2="14" y2="10"></line>
+            <line x1="3" y1="21" x2="10" y2="14"></line>
+          </svg>
+          <h2>Media Enlarge</h2>
+          <label class="toggle toggle-sm" for="enlargeToggle" title="Enable/disable media enlarge">
+            <input type="checkbox" id="enlargeToggle" checked />
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+
+        <div class="shortcut-hint">
+          <kbd>E</kbd> <span>Enlarge media</span>
+          <span class="shortcut-sep">·</span>
+          <kbd>Esc</kbd> <span>Close</span>
+        </div>
+
+        <label class="checkbox-label" for="zoomCheckbox">
+          <input type="checkbox" id="zoomCheckbox" checked />
+          <span class="checkbox-custom">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="20 6 9 17 4 12"></polyline>
+            </svg>
+          </span>
+          <span>Enable scroll-to-zoom on images</span>
+        </label>
+      </section>
+
+      <!-- Footer -->
+      <footer class="footer">
+        <span>v1.1.0</span>
+      </footer>
+    </div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>
