@@ -1,5 +1,5 @@
 /* ═══════════════════════════════════════════════════════════════
-   InstaAutoScroll — Popup Styles
+   Reels & Shorts AutoScroll — Popup Styles
    Premium dark theme with sections, glassmorphism accents
    ═══════════════════════════════════════════════════════════════ */
 
@@ -208,6 +208,14 @@ body {
   color: #a0a0ac;
   text-transform: uppercase;
   letter-spacing: 0.6px;
+}
+
+.section-header h2 .section-note {
+  font-weight: 500;
+  color: #6b6b78;
+  text-transform: none;
+  letter-spacing: 0;
+  margin-left: 4px;
 }
 
 /* ── Settings ────────────────────────────────────────────────── */

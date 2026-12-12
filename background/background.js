@@ -1,5 +1,5 @@
 /**
- * InstaAutoScroll — Background Service Worker
+ * Reels & Shorts AutoScroll — Background Service Worker
  *
  * Responsibilities:
  *  1. Relay messages between popup and content script.
@@ -14,6 +14,7 @@ const browser = globalThis.browser ?? globalThis.chrome;
 const BADGE_TEXT = {
   vertical: '▶',
   modal: '▶',
+  shorts: '▶',
   inactive: '',
   end: '■',
 };
@@ -21,6 +22,7 @@ const BADGE_TEXT = {
 const BADGE_COLOR = {
   vertical: '#22c55e',
   modal: '#6366f1',
+  shorts: '#ef4444',
   inactive: '#666666',
   end: '#f59e0b',
 };

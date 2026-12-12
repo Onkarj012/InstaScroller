@@ -1,5 +1,5 @@
 /**
- * InstaAutoScroll — Media Enlarge (Lightbox Overlay)
+ * Reels & Shorts AutoScroll — Media Enlarge (Lightbox Overlay)
  * Injected on *://*.instagram.com/*
  *
  * Video "Theater Mode":
@@ -16,6 +16,45 @@
  */
 
 const browserAPI = globalThis.browser ?? globalThis.chrome;
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function createCloseIconSvg() {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('width', '24');
+  svg.setAttribute('height', '24');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  for (const [x1, y1, x2, y2] of [['18', '6', '6', '18'], ['6', '6', '18', '18']]) {
+    const line = document.createElementNS(SVG_NS, 'line');
+    line.setAttribute('x1', x1);
+    line.setAttribute('y1', y1);
+    line.setAttribute('x2', x2);
+    line.setAttribute('y2', y2);
+    svg.appendChild(line);
+  }
+  return svg;
+}
+
+function createCarouselArrowSvg(left) {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('width', '20');
+  svg.setAttribute('height', '20');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2.5');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  const polyline = document.createElementNS(SVG_NS, 'polyline');
+  polyline.setAttribute('points', left ? '15 18 9 12 15 6' : '9 6 15 12 9 18');
+  svg.appendChild(polyline);
+  return svg;
+}
 
 /* ═══════════════════════════════════════════════════════════════
    STATE
@@ -44,11 +83,12 @@ const enlargeState = {
   // Theater mode
   dialogObserver: null,
   _theaterPollTimer: null,
+  _dialogMissingSince: null,   // when the dialog was last seen missing
   currentVideoElement: null,   // the original <video> we're mirroring
   _canvasRAF: null,            // requestAnimationFrame ID
 };
 
-const ENLARGE_DEBUG = true;
+const ENLARGE_DEBUG = false;
 function enlargeLog(...args) {
   if (ENLARGE_DEBUG) console.log('[MediaEnlarge]', ...args);
 }
@@ -71,19 +111,21 @@ async function loadEnlargeSettings() {
   }
 }
 
-browserAPI.runtime.onMessage.addListener((message) => {
-  if (message.type === 'updateMediaEnlargeSettings') {
-    if (message.mediaEnlargeEnabled !== undefined) {
-      enlargeState.enabled = message.mediaEnlargeEnabled;
-    }
-    if (message.mediaEnlargeZoom !== undefined) {
-      enlargeState.zoomEnabled = message.mediaEnlargeZoom;
-    }
-    enlargeLog('Settings updated:', {
-      enabled: enlargeState.enabled,
-      zoom: enlargeState.zoomEnabled,
-    });
+/* Settings changed in the popup reach every open tab through storage. */
+browserAPI.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'local') return;
+  if (changes.mediaEnlargeEnabled) {
+    enlargeState.enabled = changes.mediaEnlargeEnabled.newValue;
+    // Esc is ignored while disabled, so don't leave a lightbox stranded
+    if (!enlargeState.enabled) closeLightbox();
   }
+  if (changes.mediaEnlargeZoom) {
+    enlargeState.zoomEnabled = changes.mediaEnlargeZoom.newValue;
+  }
+  enlargeLog('Settings updated:', {
+    enabled: enlargeState.enabled,
+    zoom: enlargeState.zoomEnabled,
+  });
 });
 
 /* ═══════════════════════════════════════════════════════════════
@@ -155,8 +197,10 @@ function detectCarouselItems(dialog) {
   const seen = new Set();
   for (const m of mediaEls) {
     if (m.tagName === 'VIDEO') {
-      if (seen.has(m.currentSrc || m.src)) continue;
-      seen.add(m.currentSrc || m.src);
+      // Not-yet-loaded videos have no src; only dedupe real sources
+      const key = m.currentSrc || m.src;
+      if (key && seen.has(key)) continue;
+      if (key) seen.add(key);
       items.push({ type: 'video', element: m, src: m.currentSrc || m.src });
     } else if (isContentImage(m)) {
       if (seen.has(m.src)) continue;
@@ -180,6 +224,14 @@ function getCurrentCarouselIndex(items) {
 /* ═══════════════════════════════════════════════════════════════
    LIGHTBOX OVERLAY
    ═══════════════════════════════════════════════════════════════ */
+
+/**
+ * Query inside the open lightbox only. A closing overlay stays in the
+ * DOM for its 200ms fade, so document-wide id lookups can hit it.
+ */
+function lightboxQuery(selector) {
+  return enlargeState.lightboxEl?.querySelector(selector) ?? null;
+}
 
 function openLightbox() {
   if (enlargeState.lightboxOpen) return;
@@ -210,7 +262,7 @@ function openLightbox() {
 
   // Close button
   const closeBtn = document.createElement('button');
-  closeBtn.innerHTML = `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`;
+  closeBtn.appendChild(createCloseIconSvg());
   closeBtn.style.cssText = `
     position: absolute; top: 20px; right: 20px; z-index: 10;
     background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.15);
@@ -314,14 +366,11 @@ function closeLightbox() {
 }
 
 /* ═══════════════════════════════════════════════════════════════
-   THEATER MODE — Watch for video swaps + detect loops
+   THEATER MODE — Watch for video swaps
    ═══════════════════════════════════════════════════════════════
-   1. MutationObserver + polling detects when auto-scroll swaps
-      the video element in the dialog → re-create canvas.
-   2. Loop detection: Instagram reel videos have the `loop`
-      attribute, so the `ended` event never fires. We detect
-      loops via `timeupdate` (currentTime drops to near 0)
-      and dispatch ArrowRight to advance, like the auto-scroller.
+   MutationObserver + polling detects when auto-scroll swaps the
+   video element in the dialog → re-create canvas. Advancing is
+   left to the auto-scroller so the master toggle is respected.
    ═══════════════════════════════════════════════════════════════ */
 
 function startTheaterModeWatcher(dialog) {
@@ -338,9 +387,7 @@ function startTheaterModeWatcher(dialog) {
   });
 
   enlargeState._theaterPollTimer = setInterval(checkForVideoChange, 500);
-
-  // Start loop detection on the current video
-  attachLoopDetector(enlargeState.currentVideoElement);
+  enlargeState._dialogMissingSince = null;
 
   enlargeLog('Theater mode watcher started');
 }
@@ -354,66 +401,6 @@ function stopTheaterModeWatcher() {
     clearInterval(enlargeState._theaterPollTimer);
     enlargeState._theaterPollTimer = null;
   }
-  detachLoopDetector();
-}
-
-/**
- * Attach a `timeupdate` listener that detects when a looping video
- * restarts. When a loop is detected, dispatch ArrowRight to advance.
- */
-function attachLoopDetector(video) {
-  detachLoopDetector();
-  if (!video) return;
-
-  let lastTime = video.currentTime;
-  let hasPlayedPastHalf = false;
-
-  enlargeState._loopHandler = () => {
-    const ct = video.currentTime;
-    const dur = video.duration;
-
-    // Track if the video has played past the halfway point
-    // (prevents false triggers on seek)
-    if (dur > 0 && ct > dur * 0.5) {
-      hasPlayedPastHalf = true;
-    }
-
-    // Detect loop: time drops back to near start after playing past halfway
-    if (hasPlayedPastHalf && ct < 1 && lastTime > dur - 1) {
-      enlargeLog('Loop detected — advancing to next reel');
-      hasPlayedPastHalf = false;
-
-      // Set transitioning flag — Instagram briefly removes the dialog
-      // during reel transitions, so don't close the lightbox
-      enlargeState._transitioning = true;
-      setTimeout(() => { enlargeState._transitioning = false; }, 2000);
-
-      // Dispatch ArrowRight to advance the modal (same as auto-scroller)
-      const arrowEvent = new KeyboardEvent('keydown', {
-        key: 'ArrowRight',
-        code: 'ArrowRight',
-        keyCode: 39,
-        which: 39,
-        bubbles: true,
-        cancelable: true,
-      });
-      document.dispatchEvent(arrowEvent);
-    }
-
-    lastTime = ct;
-  };
-
-  enlargeState._loopVideo = video;
-  video.addEventListener('timeupdate', enlargeState._loopHandler);
-  enlargeLog('Loop detector attached to video');
-}
-
-function detachLoopDetector() {
-  if (enlargeState._loopVideo && enlargeState._loopHandler) {
-    enlargeState._loopVideo.removeEventListener('timeupdate', enlargeState._loopHandler);
-  }
-  enlargeState._loopVideo = null;
-  enlargeState._loopHandler = null;
 }
 
 function checkForVideoChange() {
@@ -422,15 +409,18 @@ function checkForVideoChange() {
   const dialog = findMediaDialog();
   if (!dialog) {
     // During reel transitions, the dialog briefly disappears.
-    // Don't close the lightbox if we just advanced.
-    if (enlargeState._transitioning) {
-      enlargeLog('Dialog missing during transition — waiting...');
+    // Only close once it has been gone for a while.
+    const now = Date.now();
+    enlargeState._dialogMissingSince ??= now;
+    if (now - enlargeState._dialogMissingSince < 2000) {
+      enlargeLog('Dialog missing — waiting...');
       return;
     }
     enlargeLog('Modal disappeared — closing lightbox');
     closeLightbox();
     return;
   }
+  enlargeState._dialogMissingSince = null;
 
   const video = dialog.querySelector('video');
   if (!video) return;
@@ -442,8 +432,6 @@ function checkForVideoChange() {
     enlargeState.carouselItems = [{ type: 'video', element: video, src: video.currentSrc || video.src }];
     enlargeState.carouselIndex = 0;
     renderCurrentMedia();
-    // Re-attach loop detector for the new video
-    attachLoopDetector(video);
   }
 }
 
@@ -452,7 +440,7 @@ function checkForVideoChange() {
    ═══════════════════════════════════════════════════════════════ */
 
 function renderCurrentMedia() {
-  const container = document.getElementById('__mediaEnlarge_mediaContainer');
+  const container = lightboxQuery('#__mediaEnlarge_mediaContainer');
   if (!container) return;
 
   stopCanvasLoop();
@@ -599,7 +587,9 @@ function handleImageZoom(e) {
   e.preventDefault();
   e.stopPropagation();
   const img = e.target;
-  const rect = img.getBoundingClientRect();
+  // The container is not transformed, so its rect is the image's resting
+  // box. The image's own rect is mid-transition while zoom animates.
+  const rect = img.parentElement.getBoundingClientRect();
   const cursorX = e.clientX - rect.left - rect.width / 2;
   const cursorY = e.clientY - rect.top - rect.height / 2;
   const prevZoom = enlargeState.zoomLevel;
@@ -607,6 +597,7 @@ function handleImageZoom(e) {
   const newZoom = Math.max(1, Math.min(5, prevZoom + delta));
   if (newZoom === prevZoom) return;
   if (newZoom > 1) {
+    // Keep the image point under the cursor fixed on screen
     const sf = newZoom / prevZoom;
     enlargeState.panX = cursorX - sf * (cursorX - enlargeState.panX);
     enlargeState.panY = cursorY - sf * (cursorY - enlargeState.panY);
@@ -633,14 +624,14 @@ function handlePanMove(e) {
   if (!enlargeState.isPanning) return;
   enlargeState.panX = enlargeState.panStartPanX + (e.clientX - enlargeState.panStartX);
   enlargeState.panY = enlargeState.panStartPanY + (e.clientY - enlargeState.panStartY);
-  const img = document.querySelector('#__mediaEnlarge_mediaContainer img');
+  const img = lightboxQuery('#__mediaEnlarge_mediaContainer img');
   if (img) applyTransform(img);
 }
 
 function handlePanEnd() {
   if (!enlargeState.isPanning) return;
   enlargeState.isPanning = false;
-  const img = document.querySelector('#__mediaEnlarge_mediaContainer img');
+  const img = lightboxQuery('#__mediaEnlarge_mediaContainer img');
   if (img) img.style.cursor = enlargeState.zoomLevel > 1 ? 'grab' : 'default';
 }
 
@@ -683,9 +674,7 @@ function addCarouselControls(overlay) {
 function createArrowButton(direction) {
   const btn = document.createElement('button');
   const isLeft = direction === 'left';
-  btn.innerHTML = isLeft
-    ? `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>`
-    : `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 6 15 12 9 18"/></svg>`;
+  btn.appendChild(createCarouselArrowSvg(isLeft));
   btn.style.cssText = `
     position: absolute; top: 50%;
     ${isLeft ? 'left: 16px' : 'right: 16px'};
@@ -711,7 +700,7 @@ function navigateCarousel(delta) {
 }
 
 function updateCarouselIndicator() {
-  const indicator = document.getElementById('__mediaEnlarge_indicator');
+  const indicator = lightboxQuery('#__mediaEnlarge_indicator');
   if (!indicator) return;
   const count = enlargeState.carouselItems.length;
   const curr = enlargeState.carouselIndex;
@@ -750,6 +739,8 @@ document.addEventListener('keydown', (e) => {
   }
   if (e.key === 'e' || e.key === 'E') {
     if (e.ctrlKey || e.metaKey || e.altKey) return;
+    // Leave the key to Instagram unless there is something to enlarge
+    if (!enlargeState.lightboxOpen && !findMediaDialog()) return;
     e.preventDefault(); e.stopPropagation();
     enlargeState.lightboxOpen ? closeLightbox() : openLightbox();
     return;

@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>InstaAutoScroll</title>
+    <title>Reels &amp; Shorts AutoScroll</title>
     <link rel="stylesheet" href="popup.css" />
   </head>
   <body>
@@ -28,7 +28,7 @@
               opacity="0.4"
             ></line>
           </svg>
-          <h1>InstaAutoScroll</h1>
+          <h1>Reels &amp; Shorts AutoScroll</h1>
         </div>
         <div class="toggle-wrapper">
           <label class="toggle" for="toggleSwitch" title="Master ON/OFF">
@@ -42,7 +42,7 @@
       <div class="status-bar" id="statusBar">
         <span class="status-dot" id="statusDot"></span>
         <span class="status-text" id="statusText"
-          >Inactive — no reels detected</span
+          >Inactive — no reels or Shorts detected</span
         >
       </div>
 
@@ -58,7 +58,7 @@
           <h2>Auto-Scroll</h2>
         </div>
 
-        <p class="settings-heading">Advance to next reel:</p>
+        <p class="settings-heading">Advance to next reel or Short:</p>
 
         <!-- Radio: When video ends -->
         <label class="radio-label" for="modeVideoEnd">
@@ -99,7 +99,7 @@
             <line x1="21" y1="3" x2="14" y2="10"></line>
             <line x1="3" y1="21" x2="10" y2="14"></line>
           </svg>
-          <h2>Media Enlarge</h2>
+          <h2>Media Enlarge <span class="section-note">Instagram</span></h2>
           <label class="toggle toggle-sm" for="enlargeToggle" title="Enable/disable media enlarge">
             <input type="checkbox" id="enlargeToggle" checked />
             <span class="toggle-slider"></span>
@@ -125,7 +125,7 @@
 
       <!-- Footer -->
       <footer class="footer">
-        <span>v1.1.0</span>
+        <span>v1.2.0</span>
       </footer>
     </div>
 
