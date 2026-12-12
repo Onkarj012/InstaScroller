@@ -93,11 +93,14 @@ async function onToggle() {
 
   try {
     const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
-    if (tab?.id) {
-      const response = await browser.tabs.sendMessage(tab.id, { type: 'toggle', enabled });
-      if (response) updateStatusUI(response.mode, response.enabled);
-    }
-  } catch {}
+    const response = tab?.id
+      ? await browser.tabs.sendMessage(tab.id, { type: 'toggle', enabled })
+      : null;
+    updateStatusUI(response?.mode ?? 'inactive', response?.enabled ?? enabled);
+  } catch {
+    // No content script on this tab (not Instagram or YouTube)
+    updateStatusUI('inactive', enabled);
+  }
 }
 
 // Content scripts in every tab pick settings up via storage.onChanged.

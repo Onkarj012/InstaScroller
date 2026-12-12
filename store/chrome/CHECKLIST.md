@@ -3,7 +3,7 @@
 ## Before upload
 
 - [ ] Run `./scripts/build-chrome.sh` → `insta-scroller-chrome.zip`
-- [ ] Confirm `manifest.json` in zip has `"version": "1.2.0"` and `service_worker` background
+- [ ] Confirm `manifest.json` in zip has `"version": "1.2.1"` and `service_worker` background
 - [ ] Push `PRIVACY.md` to GitHub `main` (policy URL must be live)
 - [ ] Add screenshots to `store/chrome/assets/` (1280×800 recommended)
 - [ ] $5 one-time Chrome Web Store developer registration (if new account)
