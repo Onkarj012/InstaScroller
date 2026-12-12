@@ -1,5 +1,5 @@
 /**
- * InstaAutoScroll — Popup Script
+ * Reels & Shorts AutoScroll — Popup Script
  *
  * Settings:
  *  - advanceMode: 'videoEnd' | 'timer'
@@ -29,11 +29,14 @@ const zoomCheckbox = document.getElementById('zoomCheckbox');
 const MODE_LABELS = {
   vertical: 'Reels Feed (vertical scroll)',
   modal: 'Profile Viewer (side navigation)',
-  inactive: 'Inactive — no reels detected',
+  shorts: 'YouTube Shorts',
+  inactive: 'Inactive — no reels or Shorts detected',
   end: 'End of list',
 };
 
 /* ── Initialize ──────────────────────────────────────────────── */
+
+let activeTabId = null;
 
 async function init() {
   const data = await browser.storage.local.get({
@@ -61,6 +64,7 @@ async function init() {
   // Get live status from content script
   try {
     const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+    activeTabId = tab?.id ?? null;
     if (tab?.id) {
       const response = await browser.tabs.sendMessage(tab.id, { type: 'getStatus' });
       if (response) {
@@ -89,24 +93,22 @@ async function onToggle() {
 
   try {
     const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
-    if (tab?.id) {
-      const response = await browser.tabs.sendMessage(tab.id, { type: 'toggle', enabled });
-      if (response) updateStatusUI(response.mode, response.enabled);
-    }
-  } catch {}
+    const response = tab?.id
+      ? await browser.tabs.sendMessage(tab.id, { type: 'toggle', enabled })
+      : null;
+    updateStatusUI(response?.mode ?? 'inactive', response?.enabled ?? enabled);
+  } catch {
+    // No content script on this tab (not Instagram or YouTube)
+    updateStatusUI('inactive', enabled);
+  }
 }
+
+// Content scripts in every tab pick settings up via storage.onChanged.
 
 async function onAdvanceModeChange() {
   const advanceMode = modeTimer.checked ? 'timer' : 'videoEnd';
   sliderGroup.style.display = advanceMode === 'timer' ? '' : 'none';
   await browser.storage.local.set({ advanceMode });
-
-  try {
-    const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
-    if (tab?.id) {
-      await browser.tabs.sendMessage(tab.id, { type: 'updateSettings', advanceMode });
-    }
-  } catch {}
 }
 
 function onDelayInput() {
@@ -116,43 +118,16 @@ function onDelayInput() {
 async function onDelayChange() {
   const delay = parseInt(delaySlider.value, 10);
   await browser.storage.local.set({ delay });
-
-  try {
-    const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
-    if (tab?.id) {
-      await browser.tabs.sendMessage(tab.id, { type: 'updateSettings', delay });
-    }
-  } catch {}
 }
 
 async function onEnlargeToggle() {
   const mediaEnlargeEnabled = enlargeToggle.checked;
   await browser.storage.local.set({ mediaEnlargeEnabled });
-
-  try {
-    const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
-    if (tab?.id) {
-      await browser.tabs.sendMessage(tab.id, {
-        type: 'updateMediaEnlargeSettings',
-        mediaEnlargeEnabled,
-      });
-    }
-  } catch {}
 }
 
 async function onZoomChange() {
   const mediaEnlargeZoom = zoomCheckbox.checked;
   await browser.storage.local.set({ mediaEnlargeZoom });
-
-  try {
-    const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
-    if (tab?.id) {
-      await browser.tabs.sendMessage(tab.id, {
-        type: 'updateMediaEnlargeSettings',
-        mediaEnlargeZoom,
-      });
-    }
-  } catch {}
 }
 
 /* ── Status UI ───────────────────────────────────────────────── */
@@ -163,7 +138,7 @@ function updateStatusUI(mode, enabled) {
   statusDot.className = 'status-dot';
   statusText.className = 'status-text';
 
-  if (enabled && (mode === 'vertical' || mode === 'modal')) {
+  if (enabled && (mode === 'vertical' || mode === 'modal' || mode === 'shorts')) {
     statusDot.classList.add('active');
     statusText.classList.add('active');
   } else if (mode === 'end') {
@@ -173,8 +148,9 @@ function updateStatusUI(mode, enabled) {
 
 /* ── Listen for status updates from background ───────────────── */
 
-browser.runtime.onMessage.addListener((message) => {
-  if (message.type === 'statusUpdate') {
+browser.runtime.onMessage.addListener((message, sender) => {
+  // Every tab broadcasts its status; only show the one this popup is for
+  if (message.type === 'statusUpdate' && sender.tab?.id === activeTabId) {
     updateStatusUI(message.mode, message.enabled);
   }
 });

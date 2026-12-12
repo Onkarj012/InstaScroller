@@ -1,5 +1,5 @@
 /**
- * InstaAutoScroll — Content Script
+ * Reels & Shorts AutoScroll — Content Script
  * Injected on *://*.instagram.com/*
  *
  * Handles:
@@ -7,7 +7,7 @@
  *  2. DOM-based mode detection (modal vs. vertical scroll vs. inactive)
  *  3. Vertical scroll mode (ArrowDown dispatch / scrollBy fallback)
  *  4. Modal chevron mode (click Next button inside role="dialog")
- *  5. Video tracking ("ended" event + MutationObserver for swaps)
+ *  5. Video tracking ("ended" + loop detection, MutationObserver for swaps)
  *  6. Cleanup / teardown
  *  7. Message passing to/from popup & background
  */
@@ -25,6 +25,8 @@ const state = {
   delay: 30,               // seconds (5–120), only used in timer mode
   advanceTimer: null,       // setTimeout id for timed advance
   videoEndedHandler: null,  // current "ended" listener reference
+  stopWatchingVideo: null,  // removes the watchVideoFinish listeners
+  finishedWhileBlocked: false, // video finished while media enlarge blocked advance
   currentVideo: null,       // currently tracked <video> element
   containerObserver: null,  // MutationObserver for video element swaps
   spaObserver: null,        // MutationObserver for SPA navigation
@@ -38,7 +40,7 @@ const state = {
    LOGGING (debug helper — disabled in production)
    ═══════════════════════════════════════════════════════════════ */
 
-const DEBUG = true;
+const DEBUG = false;
 function log(...args) {
   if (DEBUG) console.log('[InstaAutoScroll]', ...args);
 }
@@ -47,25 +49,13 @@ function log(...args) {
    1. SPA NAVIGATION DETECTION
    ═══════════════════════════════════════════════════════════════
    Instagram is a single-page app. Navigation happens via
-   history.pushState / replaceState without full page reloads.
-   We intercept those plus popstate to detect URL changes,
-   and also observe DOM mutations for modal open/close.
+   history.pushState without full page reloads. Content scripts
+   run in an isolated world, so patching pushState here never
+   sees the page's calls. Instead every DOM mutation batch
+   compares the URL, since SPA navigations always touch the DOM.
    ═══════════════════════════════════════════════════════════════ */
 
 function initSPADetection() {
-  // --- Intercept pushState / replaceState ---
-  const origPush = history.pushState.bind(history);
-  const origReplace = history.replaceState.bind(history);
-
-  history.pushState = function (...args) {
-    origPush(...args);
-    onPossibleNavigation();
-  };
-  history.replaceState = function (...args) {
-    origReplace(...args);
-    onPossibleNavigation();
-  };
-
   window.addEventListener('popstate', onPossibleNavigation);
 
   // --- MutationObserver on document.body for dialog / major DOM changes ---
@@ -83,18 +73,24 @@ function initSPADetection() {
 let detectDebounceTimer = null;
 
 /**
- * Called on every DOM mutation. We debounce and only re-run detection
- * if we're currently inactive (to avoid disrupting an active mode
- * with every tiny DOM change Instagram makes).
+ * Called on every DOM mutation batch. An active mode is only re-checked
+ * when something it depends on changed, so Instagram's constant small
+ * DOM updates don't restart it.
  */
 function onDOMMutation() {
-  // If currently inactive or not yet enabled, re-check aggressively
-  // because the DOM we're looking for may have just appeared
-  if (state.mode === 'inactive' && state.enabled) {
+  onPossibleNavigation();
+  if (!state.enabled) return;
+
+  if (state.mode === 'inactive') {
+    debouncedDetect();
+    return;
+  }
+
+  // A modal opened over the feed, or the dialog/feed we use was removed
+  const containerGone = state.activeContainer && !state.activeContainer.isConnected;
+  if (containerGone || (state.mode === 'vertical' && findReelDialog())) {
     debouncedDetect();
   }
-  // If already in a mode, only re-check on significant changes
-  // (URL changes are handled separately by onPossibleNavigation)
 }
 
 function debouncedDetect() {
@@ -109,13 +105,23 @@ function onPossibleNavigation() {
   if (newUrl !== state.lastUrl) {
     state.lastUrl = newUrl;
     log('URL changed to', newUrl);
-    // On URL change, always re-run detection regardless of current mode
-    clearTimeout(detectDebounceTimer);
-    detectDebounceTimer = setTimeout(() => {
+    // Reset now so runDetection re-activates even if the mode is unchanged
+    // (Instagram changes the URL on every reel advance). Detection waits
+    // for the DOM to settle via the debounce.
+    if (state.mode !== 'inactive') {
       teardown();
-      runDetection();
-    }, 600);
+      updateMode('inactive');
+    }
+    if (state.enabled) debouncedDetect();
   }
+}
+
+/**
+ * The Reels feed (/reels/...) or a single reel page (/reel/<id>).
+ * A creator's Reels tab (/<user>/reels/) is a grid, not the feed.
+ */
+function isReelsPath() {
+  return /^\/reels?(\/|$)/.test(location.pathname);
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -151,74 +157,94 @@ function onPossibleNavigation() {
  * @returns {{ dialog: Element, nextBtn: Element|null } | null}
  */
 function detectModalMode() {
-  // SELECTOR: role="dialog" — WAI-ARIA modal overlay
-  const dialogs = document.querySelectorAll('[role="dialog"]');
+  const dialog = findReelDialog();
+  if (!dialog) return null;
 
-  for (const dialog of dialogs) {
-    // Skip tiny dialogs (e.g. confirmation modals) — we want the
-    // full-screen or large overlay that contains reel content.
-    if (dialog.offsetWidth < 300 || dialog.offsetHeight < 300) continue;
+  // SELECTOR: aria-label="Next" — the forward chevron button
+  let nextBtn = dialog.querySelector('button[aria-label="Next"]');
 
-    // Must contain a video to be a reel/post modal
-    if (!dialog.querySelector('video')) continue;
-
-    // SELECTOR: aria-label="Next" — the forward chevron button
-    let nextBtn = dialog.querySelector('button[aria-label="Next"]');
-
-    // Fallback: look for a <button> with an SVG child on the right side
-    if (!nextBtn) {
-      const buttons = dialog.querySelectorAll('button');
-      for (const btn of buttons) {
-        if (!btn.querySelector('svg')) continue;
-        const rect = btn.getBoundingClientRect();
-        const dialogRect = dialog.getBoundingClientRect();
-        // Button is in the right third of the dialog
-        if (rect.left > dialogRect.left + dialogRect.width * 0.6) {
-          nextBtn = btn;
-          break;
-        }
+  // Fallback: look for a <button> with an SVG child on the right side
+  if (!nextBtn) {
+    const dialogRect = dialog.getBoundingClientRect();
+    for (const btn of dialog.querySelectorAll('button')) {
+      if (!btn.querySelector('svg')) continue;
+      const rect = btn.getBoundingClientRect();
+      // Button is in the right third of the dialog
+      if (rect.left > dialogRect.left + dialogRect.width * 0.6) {
+        nextBtn = btn;
+        break;
       }
     }
-
-    // A large dialog with a video is enough to confirm modal mode.
-    // Navigation buttons are optional — ArrowRight/ArrowLeft keys
-    // are the primary navigation method in Instagram's modal viewer.
-    log('Detected MODAL mode', { hasNextBtn: !!nextBtn, dialogSize: `${dialog.offsetWidth}x${dialog.offsetHeight}` });
-    return { dialog, nextBtn };
   }
 
+  // Navigation buttons are optional — ArrowRight/ArrowLeft keys
+  // are the primary navigation method in Instagram's modal viewer.
+  log('Detected MODAL mode', { hasNextBtn: !!nextBtn });
+  return { dialog, nextBtn };
+}
+
+/**
+ * The reel/post viewer dialog, if one is open. Cheap enough to run on
+ * every mutation batch.
+ */
+function findReelDialog() {
+  // SELECTOR: role="dialog" — WAI-ARIA modal overlay
+  for (const dialog of document.querySelectorAll('[role="dialog"]')) {
+    // A large dialog with a video, or any dialog holding post-sized media.
+    // The dialog's own box can be tiny when its content is positioned
+    // outside it, so the media size alone is enough.
+    const isLarge = dialog.offsetWidth >= 300 && dialog.offsetHeight >= 300;
+    if ((isLarge && dialog.querySelector('video')) || hasLargeMedia(dialog)) {
+      return dialog;
+    }
+  }
   return null;
+}
+
+/**
+ * True if the dialog shows a post-sized video or photo (not an avatar or
+ * icon), which rules out confirmation and login dialogs.
+ */
+function hasLargeMedia(dialog) {
+  for (const el of dialog.querySelectorAll('video, img')) {
+    const rect = el.getBoundingClientRect();
+    if (rect.width >= 250 && rect.height >= 250) return true;
+  }
+  return false;
+}
+
+/**
+ * Photo posts never "end", so they always advance on the timer.
+ */
+function usesTimer(container) {
+  return state.advanceMode === 'timer' || !container.querySelector('video');
 }
 
 /**
  * Detect Vertical Scroll mode.
  *
- * SELECTOR STRATEGY (multi-pass, from most to least specific):
+ * Only runs on Reels paths (see isReelsPath). Passes, from most to
+ * least specific:
  *
- * Pass 1 — Look for a scrollable div ancestor of a <video> that
- *          contains ≥2 videos.
- * Pass 2 — Look for a scrollable div with ≥1 video where the
- *          URL suggests reels context (/reels/ or /reel/).
- * Pass 3 — Check if the page itself (documentElement) is scrollable
- *          and contains video(s) in a reels URL context.
+ * Pass 1 — A scrollable div ancestor of a <video> with ≥2 videos.
+ * Pass 2 — A scrollable div ancestor with 1 video (Instagram
+ *          lazy-loads, so there may only be one in the DOM).
+ * Pass 3 — The page itself, if it scrolls.
+ * Pass 4 — A roughly viewport-sized ancestor, before the feed scrolls.
  *
- * Instagram lazy-loads videos, so there may initially be only 1 video
- * in the DOM. We use URL hints (/reels/, /reel/) to lower our
- * confidence threshold in that case.
- *
- * WHY these selectors:
- *  - <video> is semantic HTML; Instagram renders reels as <video> tags.
- *  - Scrollable container detection is structural, not class-dependent.
- *  - URL hints are only used to LOWER thresholds, not as primary detection.
+ * Scrollable container detection is structural, not class-dependent.
  *
  * @returns {{ container: Element } | null}
  */
 function detectVerticalScrollMode() {
+  // The home feed and profile grids also hold videos in a scrolling
+  // list; only the Reels feed should auto-scroll.
+  if (!isReelsPath()) return null;
+
   const videos = document.querySelectorAll('video');
   if (videos.length === 0) return null;
 
-  const isReelsUrl = /\/(reels?)\b/.test(location.pathname);
-  log('Detecting vertical mode:', { videoCount: videos.length, isReelsUrl });
+  log('Detecting vertical mode:', { videoCount: videos.length });
 
   // --- Pass 1: Find a scrollable ancestor div with multiple videos ---
   for (const video of videos) {
@@ -236,55 +262,35 @@ function detectVerticalScrollMode() {
     }
   }
 
-  // --- Pass 2: Single video in scrollable div, but URL says reels ---
-  if (isReelsUrl) {
-    for (const video of videos) {
-      let el = video.parentElement;
-      while (el && el !== document.documentElement) {
-        const isScrollable = el.scrollHeight > el.clientHeight + 50;
-        if (isScrollable && el.querySelector('video')) {
-          log('Pass 2: Found scroll container with reels URL hint');
-          return { container: el };
-        }
-        el = el.parentElement;
+  // --- Pass 2: Single video in a scrollable div ---
+  for (const video of videos) {
+    let el = video.parentElement;
+    while (el && el !== document.documentElement) {
+      if (el.scrollHeight > el.clientHeight + 50) {
+        log('Pass 2: Found scroll container with one video');
+        return { container: el };
       }
-    }
-
-    // --- Pass 3: Page-level scroll (documentElement or body) ---
-    const docEl = document.documentElement;
-    const scrollEl = document.scrollingElement || docEl;
-    if (scrollEl.scrollHeight > scrollEl.clientHeight + 50) {
-      log('Pass 3: Using document scrollingElement');
-      return { container: scrollEl };
-    }
-
-    // --- Pass 4: Even if not scrollable yet (only 1 reel loaded),
-    //     if we're on a reels URL with a video, assume vertical mode.
-    //     Find the best container: walk up from the video until we
-    //     find something large enough (roughly viewport size). ---
-    if (videos.length >= 1) {
-      const video = videos[0];
-      let bestContainer = null;
-      let el = video.parentElement;
-      while (el && el !== document.documentElement) {
-        // Look for a container that is roughly viewport-sized
-        if (el.offsetHeight >= window.innerHeight * 0.5) {
-          bestContainer = el;
-        }
-        el = el.parentElement;
-      }
-      if (bestContainer) {
-        log('Pass 4: Using best-fit container from reels URL');
-        return { container: bestContainer };
-      }
-
-      // Ultimate fallback: just use scrollingElement
-      log('Pass 4 fallback: Using scrollingElement');
-      return { container: scrollEl };
+      el = el.parentElement;
     }
   }
 
-  return null;
+  // --- Pass 3: Page-level scroll (documentElement or body) ---
+  const scrollEl = document.scrollingElement || document.documentElement;
+  if (scrollEl.scrollHeight > scrollEl.clientHeight + 50) {
+    log('Pass 3: Using document scrollingElement');
+    return { container: scrollEl };
+  }
+
+  // --- Pass 4: Not scrollable yet (only 1 reel loaded). Walk up from
+  //     the video to the outermost roughly viewport-sized container. ---
+  let bestContainer = null;
+  let el = videos[0].parentElement;
+  while (el && el !== document.documentElement) {
+    if (el.offsetHeight >= window.innerHeight * 0.5) bestContainer = el;
+    el = el.parentElement;
+  }
+  log('Pass 4: Using', bestContainer ? 'best-fit container' : 'scrollingElement');
+  return { container: bestContainer || scrollEl };
 }
 
 /**
@@ -300,9 +306,10 @@ function runDetection() {
   log('Running detection...');
 
   // Step 1 — Modal Overlay
+  // Instagram can swap the dialog element; re-activate on the new one.
   const modal = detectModalMode();
   if (modal) {
-    if (state.mode !== 'modal') {
+    if (state.mode !== 'modal' || state.activeContainer !== modal.dialog) {
       teardown();
       updateMode('modal');
       activateModalMode(modal);
@@ -313,7 +320,7 @@ function runDetection() {
   // Step 2 — Vertical Scroll Container
   const vertical = detectVerticalScrollMode();
   if (vertical) {
-    if (state.mode !== 'vertical') {
+    if (state.mode !== 'vertical' || !state.activeContainer?.isConnected) {
       teardown();
       updateMode('vertical');
       activateVerticalMode(vertical);
@@ -330,7 +337,7 @@ function runDetection() {
 
   // If on a reels URL but didn't detect anything, retry after a delay
   // because Instagram may still be loading content
-  if (/\/(reels?)\b/.test(location.pathname)) {
+  if (isReelsPath()) {
     clearTimeout(state.detectionRetryTimer);
     state.detectionRetryTimer = setTimeout(() => {
       log('Retrying detection on reels URL...');
@@ -397,7 +404,7 @@ function advanceVertical(container) {
 
   const beforeScroll = container.scrollTop;
 
-  // Method 1: dispatch ArrowDown on document (Instagram listens at document level)
+  // Method 1: dispatch ArrowDown (Instagram listens at document level)
   const event = new KeyboardEvent('keydown', {
     key: 'ArrowDown',
     code: 'ArrowDown',
@@ -406,8 +413,8 @@ function advanceVertical(container) {
     bubbles: true,
     cancelable: true,
   });
-  document.dispatchEvent(event);
-  // Also try on the container itself
+  // Dispatch once on the container; it bubbles to document, where
+  // Instagram listens. Dispatching on both would advance twice.
   container.dispatchEvent(event);
 
   // Check after a short delay if scroll happened
@@ -433,8 +440,11 @@ function advanceVertical(container) {
         afterVerticalAdvance(container);
       } else {
         log('Both scroll methods failed — might be at end');
-        // Restart timer anyway in case new content loads
-        startAdvanceTimer(() => advanceVertical(container));
+        // Timer mode retries in case new content loads; videoEnd mode
+        // retries when the current video finishes again.
+        if (state.advanceMode === 'timer') {
+          startAdvanceTimer(() => advanceVertical(container));
+        }
       }
     }, 600);
   }, 400);
@@ -443,6 +453,7 @@ function advanceVertical(container) {
 function afterVerticalAdvance(container) {
   // Re-track the video in the now-visible section
   setTimeout(() => {
+    if (state.mode !== 'vertical') return;
     trackVideoInContainer(container);
     // Only restart timer in timer mode; in videoEnd mode,
     // the ended listener on the new video handles advancement
@@ -458,16 +469,17 @@ function afterVerticalAdvance(container) {
 
 function activateModalMode(detection) {
   const { dialog } = detection;
+  state.activeContainer = dialog;
   log('Activating modal mode, advanceMode:', state.advanceMode);
 
   // Track current video inside the dialog
   trackVideoInContainer(dialog);
 
-  // Only start the timer if in timer mode
-  if (state.advanceMode === 'timer') {
+  // Timer mode, or a photo post that has no video to finish
+  if (usesTimer(dialog)) {
     startAdvanceTimer(() => advanceModal());
   }
-  // In videoEnd mode, the ended listener on the video handles advancement
+  // Otherwise the video finish listener handles advancement
 
   // Watch for content changes inside dialog (video swaps, etc.)
   state.containerObserver = new MutationObserver(() => {
@@ -490,7 +502,8 @@ function activateModalMode(detection) {
  *     <video> element appeared. If not, we may be at the end.
  */
 function advanceModal() {
-  if (!state.enabled || state.mode !== 'modal') return;
+  // 'end' is still the modal viewer; retry in case more posts loaded
+  if (!state.enabled || (state.mode !== 'modal' && state.mode !== 'end')) return;
 
   // Don't advance while media enlarge is active
   if (window.__mediaEnlargeActive) {
@@ -507,10 +520,11 @@ function advanceModal() {
     return;
   }
 
-  // Capture current video to detect if navigation succeeded
+  // Capture current video and URL to detect if navigation succeeded
   const videoBefore = modal.dialog.querySelector('video');
+  const urlBefore = location.href;
 
-  // Method 1: Dispatch ArrowRight on the dialog and document.
+  // Method 1: Dispatch ArrowRight on the dialog; it bubbles to document.
   // Instagram's modal viewer listens for ArrowRight/ArrowLeft
   // to navigate between reels/posts.
   const arrowEvent = new KeyboardEvent('keydown', {
@@ -522,12 +536,11 @@ function advanceModal() {
     cancelable: true,
   });
   modal.dialog.dispatchEvent(arrowEvent);
-  document.dispatchEvent(arrowEvent);
   log('Dispatched ArrowRight');
 
   // Check after a delay if navigation happened
   setTimeout(() => {
-    if (state.mode !== 'modal') return;
+    if (state.mode !== 'modal' && state.mode !== 'end') return;
 
     const newModal = detectModalMode();
     if (!newModal) {
@@ -540,10 +553,12 @@ function advanceModal() {
     const videoChanged = videoAfter !== videoBefore ||
                          (videoAfter && videoBefore && videoAfter.currentSrc !== videoBefore.currentSrc);
 
-    if (videoChanged) {
+    // Photo → photo navigation has no video to compare; the URL changes.
+    if (videoChanged || location.href !== urlBefore) {
       log('ArrowRight navigation succeeded');
+      if (state.mode === 'end') updateMode('modal');
       trackVideoInContainer(newModal.dialog);
-      if (state.advanceMode === 'timer') {
+      if (usesTimer(newModal.dialog)) {
         startAdvanceTimer(() => advanceModal());
       }
       return;
@@ -557,8 +572,9 @@ function advanceModal() {
       setTimeout(() => {
         const afterClick = detectModalMode();
         if (afterClick) {
+          if (state.mode === 'end') updateMode('modal');
           trackVideoInContainer(afterClick.dialog);
-          if (state.advanceMode === 'timer') {
+          if (usesTimer(afterClick.dialog)) {
             startAdvanceTimer(() => advanceModal());
           }
         } else {
@@ -568,9 +584,13 @@ function advanceModal() {
       return;
     }
 
-    // Neither method worked — might be at the end of the list
+    // Neither method worked — might be at the end of the list.
+    // Listeners stay attached, so the next finish (or timer) retries.
     log('No navigation occurred — end of list');
     updateMode('end');
+    if (usesTimer(newModal.dialog)) {
+      startAdvanceTimer(() => advanceModal());
+    }
   }, 600);
 }
 
@@ -646,7 +666,8 @@ function attachVideoListener(video) {
 
     // Don't advance if media enlarge lightbox or fullscreen is active
     if (window.__mediaEnlargeActive) {
-      log('Video ended — skipping advance (media enlarge active)');
+      log('Video ended — deferring advance (media enlarge active)');
+      state.finishedWhileBlocked = true;
       return;
     }
 
@@ -658,12 +679,13 @@ function attachVideoListener(video) {
     if (state.mode === 'vertical') {
       const container = state.activeContainer || findScrollContainer(video);
       if (container) advanceVertical(container);
-    } else if (state.mode === 'modal') {
+    } else if (state.mode === 'modal' || state.mode === 'end') {
       advanceModal();
     }
   };
 
-  video.addEventListener('ended', state.videoEndedHandler);
+  // Handles both "ended" and looping reels (see videoFinish.js)
+  state.stopWatchingVideo = watchVideoFinish(video, state.videoEndedHandler);
 }
 
 /* ── Re-arm auto-advance after Media Enlarge deactivates ─────── */
@@ -678,32 +700,33 @@ window.addEventListener('mediaEnlargeDeactivated', () => {
     if (state.mode === 'vertical') {
       const container = state.activeContainer || findActiveVerticalContainer();
       if (container) startAdvanceTimer(() => advanceVertical(container));
-    } else if (state.mode === 'modal') {
+    } else if (state.mode === 'modal' || state.mode === 'end') {
       startAdvanceTimer(() => advanceModal());
     }
   } else {
-    // videoEnd mode: the current video may have already ended while
-    // we were blocked. Check if the video has ended and advance now.
-    if (state.currentVideo && state.currentVideo.ended) {
-      log('Video already ended during enlarge — advancing now');
+    // videoEnd mode: the current video may have finished while
+    // we were blocked. If so, advance now.
+    if (state.finishedWhileBlocked && state.currentVideo) {
+      log('Video finished during enlarge — advancing now');
+      state.finishedWhileBlocked = false;
       clearTimeout(state.advanceTimer);
       if (state.mode === 'vertical') {
         const container = state.activeContainer || findScrollContainer(state.currentVideo);
         if (container) advanceVertical(container);
-      } else if (state.mode === 'modal') {
+      } else if (state.mode === 'modal' || state.mode === 'end') {
         advanceModal();
       }
     }
-    // Otherwise, the ended listener is still attached and will fire naturally
+    // Otherwise, the finish listener is still attached and will fire naturally
   }
 });
 
 function detachVideoListener() {
-  if (state.currentVideo && state.videoEndedHandler) {
-    state.currentVideo.removeEventListener('ended', state.videoEndedHandler);
-  }
+  if (state.stopWatchingVideo) state.stopWatchingVideo();
   state.currentVideo = null;
   state.videoEndedHandler = null;
+  state.stopWatchingVideo = null;
+  state.finishedWhileBlocked = false;
 }
 
 /**
@@ -789,35 +812,9 @@ browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return true;
 
     case 'toggle':
-      state.enabled = message.enabled;
-      log('Toggled:', state.enabled);
-      if (state.enabled) {
-        runDetection();
-      } else {
-        teardown();
-        updateMode('inactive');
-      }
+      // Also arrives via storage.onChanged; setEnabled ignores repeats
+      setEnabled(message.enabled);
       sendResponse({ enabled: state.enabled, mode: state.mode });
-      return true;
-
-    case 'updateSettings':
-      if (message.advanceMode !== undefined) state.advanceMode = message.advanceMode;
-      if (message.delay !== undefined) state.delay = message.delay;
-      log('Settings updated:', { advanceMode: state.advanceMode, delay: state.delay });
-
-      // Clear existing timer
-      clearTimeout(state.advanceTimer);
-
-      // If in timer mode and active, restart the advance timer
-      if (state.enabled && state.mode !== 'inactive' && state.advanceMode === 'timer') {
-        if (state.mode === 'vertical') {
-          const container = state.activeContainer || findActiveVerticalContainer();
-          if (container) startAdvanceTimer(() => advanceVertical(container));
-        } else if (state.mode === 'modal') {
-          startAdvanceTimer(() => advanceModal());
-        }
-      }
-      sendResponse({ ok: true });
       return true;
 
     case 'ping':
@@ -825,6 +822,48 @@ browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return true;
   }
 });
+
+/* Settings changed in the popup reach every open tab through storage. */
+browser.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'local') return;
+  if (changes.enabled) setEnabled(changes.enabled.newValue);
+  if (changes.advanceMode || changes.delay) {
+    applyAdvanceSettings({
+      advanceMode: changes.advanceMode?.newValue,
+      delay: changes.delay?.newValue,
+    });
+  }
+});
+
+function setEnabled(enabled) {
+  if (enabled === state.enabled) return;
+  state.enabled = enabled;
+  log('Toggled:', state.enabled);
+  if (state.enabled) {
+    runDetection();
+  } else {
+    teardown();
+    updateMode('inactive');
+  }
+}
+
+function applyAdvanceSettings({ advanceMode, delay }) {
+  if (advanceMode !== undefined) state.advanceMode = advanceMode;
+  if (delay !== undefined) state.delay = delay;
+  log('Settings updated:', { advanceMode: state.advanceMode, delay: state.delay });
+
+  clearTimeout(state.advanceTimer);
+  if (!state.enabled) return;
+
+  // Restart the advance timer where the new settings call for one
+  if (state.mode === 'vertical' && state.advanceMode === 'timer') {
+    const container = state.activeContainer || findActiveVerticalContainer();
+    if (container) startAdvanceTimer(() => advanceVertical(container));
+  } else if (state.mode === 'modal' || state.mode === 'end') {
+    const modal = detectModalMode();
+    if (modal && usesTimer(modal.dialog)) startAdvanceTimer(() => advanceModal());
+  }
+}
 
 /**
  * Find the currently active vertical scroll container.
